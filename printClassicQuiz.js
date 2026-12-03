@@ -1,5 +1,5 @@
 (async function canvasQuizPrinterPro() {
-  /* Canvas Classic Quiz Printer Pro v3.1
+  /* Canvas Classic Quiz Printer Pro v3.2
      Standalone bookmarklet script. Generates genuine DOCX and print/PDF.
      Read-only Canvas API, with no external library dependency.
   */
@@ -113,14 +113,78 @@
       ? seededShuffle(items, `${courseId}:${quizId}:${q.id}:answers`)
       : [...items];
   }
-  function includedQuestions(questions, opt) {
-    const groups = new Set();
-    return questions.filter(q => {
-      if (!opt.onePerGroup || !q.quiz_group_id) return true;
-      if (groups.has(q.quiz_group_id)) return false;
-      groups.add(q.quiz_group_id);
-      return true;
-    });
+  async function prepareExport(questions, groups, opt, loadBank, shuffle, seed, quiz) {
+    const warnings=[];
+    const sorted=(items)=>[...items].sort((a,b)=>(Number(a.position)||0)-(Number(b.position)||0));
+    const byGroup=new Map();
+    const roots=[];
+    const groupIds=new Set(groups.map(g=>String(g.id)));
+    for(const q of questions){
+      const id=q.quiz_group_id;
+      if(id!==null && id!==undefined && String(id)!=="" && String(id)!=="0"){
+        const key=String(id);
+        if(!groupIds.has(key)) throw Error(`Canvas returned questions in group ${key}, but the group settings are missing. Export stopped.`);
+        if(!byGroup.has(key))byGroup.set(key,[]);
+        byGroup.get(key).push(q);
+      }else roots.push({position:q.position,question:q});
+    }
+    for(const group of groups) roots.push({position:group.position,group});
+    const output=[];
+    const bankCache=new Map();
+    for(const item of sorted(roots)){
+      if(item.question){output.push({...item.question});continue;}
+      const g=item.group;
+      const name=g.name || `Group ${g.id}`;
+      const pick=Number(g.pick_count);
+      const points=Number(g.question_points);
+      if(g.pick_count==null || !Number.isInteger(pick) || pick<0 ||
+         g.question_points==null || !Number.isFinite(points) || points<0)
+        throw Error(`Invalid question count or points for "${name}". Export stopped.`);
+      let pool=sorted(byGroup.get(String(g.id))||[]);
+      if(g.assessment_question_bank_id){
+        const bankId=String(g.assessment_question_bank_id);
+        try{
+          if(!bankCache.has(bankId))bankCache.set(bankId,await loadBank(bankId));
+          const bank=bankCache.get(bankId);
+          if(!Array.isArray(bank))throw Error("Unexpected question bank response");
+          // A linked group draws from the linked bank rather than its local question rows.
+          pool=sorted(bank);
+        }catch(e){
+          warnings.push(`"${name}": linked bank ${bankId} could not be retrieved (${e.message}). No bank questions were assumed.`);
+          pool=[];
+        }
+      }
+      if(pool.length<pick)warnings.push(`"${name}": Canvas is configured to draw ${pick}, but only ${pool.length} questions are available.`);
+      const chosen=opt.respectGroups ? shuffle(pool,`${seed}:group:${g.id}`).slice(0,pick) : pool;
+      for(const q of chosen){
+        output.push({...q,quiz_group_id:g.id,points_possible:q.question_type==="text_only_question"?0:points});
+      }
+    }
+    let points=0;
+    let validPoints=true;
+    let count=0;
+    for(const q of output){
+      if(q.question_type==="text_only_question")continue;
+      count++;
+      const p=Number(q.points_possible);
+      if(q.points_possible==null || q.points_possible==="" || !Number.isFinite(p)){
+        validPoints=false;
+        warnings.push(`Question ${count}: point value is missing or invalid.`);
+      }else points+=p;
+      if(["multiple_choice_question","multiple_answers_question","true_false_question","matching_question","multiple_dropdowns_question","fill_in_multiple_blanks_question"].includes(q.question_type) &&
+         (!Array.isArray(q.answers)||!q.answers.length))
+        warnings.push(`Question ${count}: Canvas did not return answer options.`);
+      if(q.question_type==="calculated_question")warnings.push(`Question ${count}: formula question requires manual review of variables and values.`);
+      if(q.question_type==="file_upload_question")warnings.push(`Question ${count}: file-upload question needs paper-specific instructions.`);
+    }
+    points=Math.round(points*1e8)/1e8;
+    const reportedPoints=quiz.points_possible==null?null:Number(quiz.points_possible);
+    const reportedCount=quiz.question_count==null?null:Number(quiz.question_count);
+    if(Number.isFinite(reportedPoints)&&validPoints&&Math.abs(points-reportedPoints)>1e-7)
+      warnings.push(`Export totals ${points} points; Canvas reports ${reportedPoints} points.`);
+    if(Number.isFinite(reportedCount)&&count!==reportedCount)
+      warnings.push(`Export contains ${count} numbered questions; Canvas reports ${reportedCount}. Text-only items are not numbered.`);
+    return {questions:output,total:validPoints?points:null,count,warnings};
   }
   function numericAnswer(q) {
     return (q.answers || []).map(a => {
@@ -229,7 +293,7 @@
       </header>
       <div style="padding:20px;display:flex;flex-direction:column;gap:14px;font-size:14px">
         <label><input id="qp-points" type="checkbox" checked> Show point values</label>
-        <label><input id="qp-groups" type="checkbox" checked> One sample question per random group</label>
+        <label><input id="qp-groups" type="checkbox" checked> Use Canvas question-group draw counts</label>
         <label><input id="qp-shuffle" type="checkbox"> Shuffle answer choices</label>
         <label><input id="qp-key" type="checkbox"> Include correct answers and answer key</label>
         <label><input id="qp-link" type="checkbox"> Include online quiz link</label>
@@ -257,7 +321,7 @@
     sel("#qp-generate").onclick = () => {
       const opt = {
         points:sel("#qp-points").checked,
-        onePerGroup:sel("#qp-groups").checked,
+        respectGroups:sel("#qp-groups").checked,
         shuffle:sel("#qp-shuffle").checked,
         key:sel("#qp-key").checked,
         link:sel("#qp-link").checked,
@@ -293,7 +357,7 @@
   function printHTML(course, quiz, questions) {
     let n = 0;
     const keyRows = [];
-    const blocks = includedQuestions(questions, opt).map(q => {
+    const blocks = questions.map(q => {
       const type = q.question_type;
       const questionSource = removeLeadingBlankQuestionParagraphs(q.question_text);
       if (type === "text_only_question") return `<div class="text-only">${clean(questionSource)}</div>`;
@@ -348,7 +412,7 @@
       Turn off browser headers and footers for the cleanest PDF.</div>
       <header class="doc-header"><h1>${esc(quiz.title || "Quiz")}</h1>
       <div class="meta"><div><b>Course:</b> ${esc(course.name)}</div>
-      <div><b>Total Points:</b> ${esc(quiz.points_possible ?? "")}</div>
+      <div><b>Total Points:</b> ${esc(quiz.exportPoints ?? "Review required")}</div>
       ${opt.link ? `<div><b>Online:</b> ${esc(url)}</div>` : ""}</div>
       <div class="student"><span>Name: ______________________________</span><span>Score: ______________</span></div></header>
       ${quiz.description ? `<div class="instructions">${clean(quiz.description)}</div>` : ""}
@@ -539,7 +603,7 @@
       const url = `${location.origin}/courses/${courseId}/quizzes/${quizId}`;
       sections.push(paragraph(run(title,{bold:true,size:36}),{after:170}));
       sections.push(paragraph(run(`Course: ${course.name || ""}`),{after:50}));
-      sections.push(paragraph(run(`Total Points: ${quiz.points_possible ?? ""}`),{after:50}));
+      sections.push(paragraph(run(`Total Points: ${quiz.exportPoints ?? "Review required"}`),{after:50}));
       if (opt.link) sections.push(paragraph(run(`Online Quiz: ${url}`,{color:"0563C1",underline:true,size:18}),{after:130}));
       sections.push(paragraph(run("Name: ___________________________       Score: __________"),{after:260}));
       if (quiz.description) {
@@ -548,7 +612,7 @@
       }
       let n=0;
       const keyRows=[];
-      const list=includedQuestions(questions,opt);
+      const list=questions;
       for (let i=0; i<list.length; i++) {
         const q=list[i];
         status(`Building Word document: ${i+1} of ${list.length}`);
@@ -743,9 +807,28 @@
       getJSON(`/api/v1/courses/${courseId}/quizzes/${quizId}`)
     ]);
     status("Loading quiz questions...");
-    const questions=await getPages(`/api/v1/courses/${courseId}/quizzes/${quizId}/questions?per_page=100`);
-    questions.sort((a,b)=>(a.position??0)-(b.position??0));
-    if (!questions.length) throw Error("Canvas returned no quiz questions.");
+    const rawQuestions=await getPages(`/api/v1/courses/${courseId}/quizzes/${quizId}/questions?per_page=100`);
+    status("Checking question groups and linked banks...");
+    const groupResponse=await getJSON(`/api/v1/courses/${courseId}/quizzes/${quizId}/groups`);
+    const groups=groupResponse?.quiz_groups;
+    if(!Array.isArray(groups))throw Error("Canvas did not return the expected quiz group settings.");
+    const plan=await prepareExport(rawQuestions,groups,opt,
+      id=>getPages(`/api/v1/question_banks/${encodeURIComponent(id)}/questions?per_page=100`),
+      seededShuffle,`${courseId}:${quizId}`,quiz);
+    const questions=plan.questions;
+    if(!questions.length)throw Error("No exportable quiz questions were returned. "+plan.warnings.join(" "));
+    quiz.exportPoints=plan.total;
+    if(plan.warnings.length){
+      const message=`Review before export: ${plan.count} numbered questions, ${plan.total??"unknown"} points.\n\n`+
+        plan.warnings.slice(0,20).map(w=>"• "+w).join("\n")+
+        (plan.warnings.length>20?`\n...and ${plan.warnings.length-20} additional warnings.`:"")+
+        "\n\nContinue with this export?";
+      if(!window.confirm(message)){
+        if(preview&&!preview.closed)preview.close();
+        dialog.remove();
+        return;
+      }
+    }
     const filename=(quiz.title||"Quiz").replace(/[^a-z0-9]+/gi,"_").replace(/^_+|_+$/g,"")||"Quiz";
     if (opt.format==="docx") {
       const builder=new NativeDocx();
