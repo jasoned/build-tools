@@ -1,5 +1,5 @@
 (async function canvasQuizPrinterPro() {
-  /* Canvas Classic Quiz Printer Pro v3.2
+  /* Canvas Classic Quiz Printer Pro v3.3
      Standalone bookmarklet script. Generates genuine DOCX and print/PDF.
      Read-only Canvas API, with no external library dependency.
   */
@@ -316,33 +316,12 @@
   document.body.appendChild(dialog);
   const sel = id => dialog.querySelector(id);
   const status = msg => { sel("#qp-status").textContent = msg; };
-  const settings = await new Promise(resolve => {
-    sel("#qp-cancel").onclick = () => { dialog.remove(); resolve(null); };
-    sel("#qp-generate").onclick = () => {
-      const opt = {
-        points:sel("#qp-points").checked,
-        respectGroups:sel("#qp-groups").checked,
-        shuffle:sel("#qp-shuffle").checked,
-        key:sel("#qp-key").checked,
-        link:sel("#qp-link").checked,
-        format:sel("#qp-format").value
-      };
-      let preview = null;
-      if (opt.format === "print") {
-        preview = window.open("", "_blank");
-        if (!preview) {
-          status("Popup blocked. Allow popups for Canvas and try again.");
-          return;
-        }
-        preview.document.body.textContent = "Preparing quiz...";
-      }
-      sel("#qp-generate").disabled = true;
-      sel("#qp-generate").textContent = "Processing...";
-      resolve({opt, preview});
-    };
-  });
-  if (!settings) return;
-  const {opt, preview} = settings;
+  // Each Generate click starts a new attempt, including after an error.
+  let opt = null;
+  let busy = false;
+  sel("#qp-cancel").onclick = () => {
+    if (!busy) dialog.remove();
+  };
 
   function responseLines(n) {
     return `<div class="response-lines">${Array.from({length:n}, () => '<div class="response-line"></div>').join("")}</div>`;
@@ -800,7 +779,34 @@
     link.remove();
     setTimeout(()=>URL.revokeObjectURL(url),10000);
   }
-  try {
+  const generateButton = sel("#qp-generate");
+  const cancelButton = sel("#qp-cancel");
+  async function generateExport() {
+    if (busy) return;
+    opt = {
+      points:sel("#qp-points").checked,
+      respectGroups:sel("#qp-groups").checked,
+      shuffle:sel("#qp-shuffle").checked,
+      key:sel("#qp-key").checked,
+      link:sel("#qp-link").checked,
+      format:sel("#qp-format").value
+    };
+
+    sel("#qp-status").style.color="#475569";
+    let preview = null;
+    let finishedWithWarnings = false;
+    busy = true;
+    generateButton.disabled = true;
+    generateButton.textContent = "Processing...";
+    cancelButton.disabled = true;
+
+    try {
+      // Open from the actual click before awaiting API requests.
+      if(opt.format==="print"){
+        preview=window.open("","_blank");
+        if(!preview)throw Error("Popup blocked. Allow popups for Canvas and try again.");
+        preview.document.body.textContent="Preparing quiz...";
+      }
     status("Loading quiz information...");
     const [course,quiz]=await Promise.all([
       getJSON(`/api/v1/courses/${courseId}`),
@@ -825,7 +831,7 @@
         "\n\nContinue with this export?";
       if(!window.confirm(message)){
         if(preview&&!preview.closed)preview.close();
-        dialog.remove();
+        status("Export canceled. Change your settings or click Cancel to close.");
         return;
       }
     }
@@ -838,6 +844,7 @@
       if (builder.imageWarnings) {
         status(`Word document saved. ${builder.imageWarnings} image(s) could not be embedded and are identified in the document.`);
         const gen=sel("#qp-generate");
+        finishedWithWarnings=true;
         gen.textContent="Close";
         gen.disabled=false;
         gen.onclick=()=>dialog.remove();
@@ -846,6 +853,7 @@
       }
     } else {
       status("Preparing print preview...");
+      if(!preview || preview.closed)throw Error("Print preview was closed. Click Generate to open it again.");
       preview.document.open();
       preview.document.write(printHTML(course,quiz,questions));
       preview.document.close();
@@ -856,9 +864,17 @@
     console.error(e);
     status(`Error: ${e.message}`);
     sel("#qp-status").style.color="#b91c1c";
-    const btn=sel("#qp-generate");
-    btn.textContent="Generate";
-    btn.disabled=false;
     if (preview && !preview.closed) preview.close();
+    } finally {
+      busy=false;
+      if(dialog.isConnected){
+        cancelButton.disabled=false;
+        if(!finishedWithWarnings){
+          generateButton.textContent="Generate";
+          generateButton.disabled=false;
+        }
+      }
+    }
   }
+  generateButton.onclick=generateExport;
 })();
