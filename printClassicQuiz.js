@@ -1,5 +1,5 @@
 (async function canvasQuizPrinterPro() {
-  /* Canvas Classic Quiz Printer Pro v3.0
+  /* Canvas Classic Quiz Printer Pro v3.1
      Standalone bookmarklet script. Generates genuine DOCX and print/PDF.
      Read-only Canvas API, with no external library dependency.
   */
@@ -37,6 +37,37 @@
     });
     return div.innerHTML;
   }
+  // Remove only empty paragraphs at the very start of a Canvas question.
+  // Preserve interior/trailing blank paragraphs and paragraphs containing media.
+  function removeLeadingBlankQuestionParagraphs(html) {
+    const container = document.createElement("div");
+    container.innerHTML = html || "";
+
+    while (container.firstChild) {
+      const first = container.firstChild;
+
+      // Ignore formatting whitespace between leading paragraphs.
+      if (first.nodeType === Node.COMMENT_NODE ||
+          (first.nodeType === Node.TEXT_NODE &&
+           !first.textContent.replace(/\u00a0/g, " ").trim())) {
+        first.remove();
+        continue;
+      }
+
+      if (first.nodeType !== Node.ELEMENT_NODE || first.tagName !== "P") break;
+
+      const text = first.textContent.replace(/[\u00a0\u200b\ufeff]/g, "").trim();
+      const containsContent = first.querySelector(
+        "img,svg,math,iframe,video,audio,canvas,object,embed,table,hr,input"
+      );
+      if (text || containsContent) break;
+
+      first.remove();
+    }
+
+    return container.innerHTML;
+  }
+
   function plain(html) {
     const div = document.createElement("div");
     div.innerHTML = clean(html);
@@ -264,9 +295,10 @@
     const keyRows = [];
     const blocks = includedQuestions(questions, opt).map(q => {
       const type = q.question_type;
-      if (type === "text_only_question") return `<div class="text-only">${clean(q.question_text)}</div>`;
+      const questionSource = removeLeadingBlankQuestionParagraphs(q.question_text);
+      if (type === "text_only_question") return `<div class="text-only">${clean(questionSource)}</div>`;
       n++;
-      let question = clean(q.question_text);
+      let question = clean(questionSource);
       let answers = "";
       if (["fill_in_multiple_blanks_question","multiple_dropdowns_question"].includes(type))
         question = fillBlanks(question, q, opt.key);
@@ -520,13 +552,14 @@
       for (let i=0; i<list.length; i++) {
         const q=list[i];
         status(`Building Word document: ${i+1} of ${list.length}`);
+        const questionSource = removeLeadingBlankQuestionParagraphs(q.question_text);
         if (q.question_type === "text_only_question") {
-          sections.push(...await this.rich(q.question_text,{before:120,after:130}));continue;
+          sections.push(...await this.rich(questionSource,{before:120,after:130}));continue;
         }
         n++;
         const type = q.question_type;
         const prompt = ["fill_in_multiple_blanks_question","multiple_dropdowns_question"].includes(type)
-          ? fillBlanks(q.question_text,q,opt.key) : q.question_text || "";
+          ? fillBlanks(questionSource,q,opt.key) : questionSource;
         sections.push(...await this.rich(prompt,
           {indent:380,hanging:380,before:160,after:95,keepNext:true},run(`${n}. `,{bold:true})));
         if (opt.points) sections.push(paragraph(run(`(${q.points_possible ?? 0} pts)`,{size:16,color:"666666"}),{
